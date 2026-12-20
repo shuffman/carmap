@@ -1,6 +1,6 @@
 # CarMap
 
-**Live at [carmap.fulgent.org](https://carmap.fulgent.org)** — deployed on [Railway](https://railway.com) (Caddy static server; pushes to `main` auto-deploy).
+**Live at [carmap.fulgent.org](https://carmap.fulgent.org)** — served by Cloudflare Pages (project `carmap`). Deploy with `./deploy.sh`, which uploads `index.html` and `404.html`; pushing to `main` does not deploy.
 
 A client-side web app that parses a CARFAX vehicle history report PDF and plots the car's full history on an interactive map.
 
