@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>CarMap v1.3.3 — Vehicle History Visualizer</title>
+<title>CarMap v1.3.4 — Vehicle History Visualizer</title>
 <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"/>
 <style>
 *,*::before,*::after{box-sizing:border-box;margin:0;padding:0}
@@ -112,7 +112,7 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;h
 
 <!-- Upload -->
 <div id="upload-screen">
-  <div class="logo">Car<span>Map</span> <span style="font-size:1rem;font-weight:400;color:#475569;letter-spacing:0">v1.3.3</span></div>
+  <div class="logo">Car<span>Map</span> <span style="font-size:1rem;font-weight:400;color:#475569;letter-spacing:0">v1.3.4</span></div>
   <div class="tagline">Upload a CARFAX report PDF to see your vehicle's full history plotted on a map.</div>
   <div id="drop-zone">
     <div class="drop-icon">📄</div>
@@ -324,6 +324,29 @@ const LOC_EMBED  = new RegExp(String.raw`\b(${CITY}),\s+([A-Z]{2})\b`);
 // No leading \b: with glued names like "MissouriSt. Louis" there is no word boundary at
 // the "St", so this pattern must be allowed to start mid-concatenation.
 const LOC_AT_END = new RegExp(String.raw`(${CITY}),\s+([A-Z]{2})$`);
+// Full state / province name → postal code. Used when an event's source cell names only
+// the region ("Quebec Registration issued or renewed") and no city line follows.
+const REGIONS = {
+  Alabama:'AL', Alaska:'AK', Arizona:'AZ', Arkansas:'AR', California:'CA', Colorado:'CO',
+  Connecticut:'CT', Delaware:'DE', 'District of Columbia':'DC', Florida:'FL', Georgia:'GA',
+  Hawaii:'HI', Idaho:'ID', Illinois:'IL', Indiana:'IN', Iowa:'IA', Kansas:'KS', Kentucky:'KY',
+  Louisiana:'LA', Maine:'ME', Maryland:'MD', Massachusetts:'MA', Michigan:'MI', Minnesota:'MN',
+  Mississippi:'MS', Missouri:'MO', Montana:'MT', Nebraska:'NE', Nevada:'NV', 'New Hampshire':'NH',
+  'New Jersey':'NJ', 'New Mexico':'NM', 'New York':'NY', 'North Carolina':'NC', 'North Dakota':'ND',
+  Ohio:'OH', Oklahoma:'OK', Oregon:'OR', Pennsylvania:'PA', 'Rhode Island':'RI',
+  'South Carolina':'SC', 'South Dakota':'SD', Tennessee:'TN', Texas:'TX', Utah:'UT', Vermont:'VT',
+  Virginia:'VA', Washington:'WA', 'West Virginia':'WV', Wisconsin:'WI', Wyoming:'WY',
+  Alberta:'AB', 'British Columbia':'BC', Manitoba:'MB', 'New Brunswick':'NB',
+  'Newfoundland and Labrador':'NL', Newfoundland:'NL', 'Nova Scotia':'NS', Ontario:'ON',
+  'Prince Edward Island':'PE', Quebec:'QC', Saskatchewan:'SK', Yukon:'YT',
+  'Northwest Territories':'NT', Nunavut:'NU',
+};
+const CA_PROVINCES = new Set(['AB','BC','MB','NB','NL','NS','ON','PE','QC','SK','YT','NT','NU']);
+const REGION_NAMES = Object.keys(REGIONS).sort((a, b) => b.length - a.length);
+function leadingRegion(text) {
+  return REGION_NAMES.find(n => text === n || text.startsWith(n + ' ')) || null;
+}
+
 // Standalone integer — after tab-splitting a web page row this becomes the mileage cell
 const STANDALONE_NUM = /^[\d,]+$/;
 
@@ -383,6 +406,10 @@ function parseLines(rawLines) {
   // but no MM/DD/YYYY date rows, so opening on the first owner label can't produce
   // false event records — only the Detailed History section has actual date rows.
   let seenAnyOwner = false;
+  // Reports for vehicles not titled solely in the US (e.g. exported to Canada) have no
+  // owner sections: CARFAX lists every event in one flat "Detailed History" table.
+  let sawOwnerHeader = false;
+  let currentStartLine = null;
 
   console.log('[CarMap] extracted lines:', rawLines.length);
   // Log first 60 lines for debugging
@@ -446,8 +473,11 @@ function parseLines(rawLines) {
       currentEvent = null;
       currentOwner = ownerN;
       seenAnyOwner = true;
+      sawOwnerHeader = true;
       continue;
     }
+
+    if (/^detailed history$/i.test(line)) { seenAnyOwner = true; continue; }
 
     // Don't record events until we've seen at least one owner section header
     if (!seenAnyOwner) continue;
@@ -461,6 +491,9 @@ function parseLines(rawLines) {
     // ── Date line → new event ──
     const dateM = line.match(DATE_RE);
     if (dateM) {
+      // A table row split across pages is printed again at the top of the next page
+      if (currentEvent && line === currentStartLine) continue;
+      currentStartLine = line;
       if (currentEvent) events.push(currentEvent);
       const milM = line.match(MIL_RE);
       currentEvent = {
@@ -472,6 +505,7 @@ function parseLines(rawLines) {
       };
       const skip = milM ? milM[0].length : dateM[0].length;
       const rest = line.slice(skip).trim();
+      currentEvent.sourceRegion = leadingRegion(rest);
       if (rest) currentEvent.commentLines.push(rest);
       continue;
     }
@@ -501,6 +535,9 @@ function parseLines(rawLines) {
         const emb = line.match(LOC_EMBED);
         if (emb) {
           currentEvent.location = `${emb[1].trim()}, ${emb[2]}`;
+          // PDF rows put the next comment beside the city: "Whitehouse Station, NJ - New owner reported"
+          const after = line.slice(emb.index + emb[0].length);
+          if (/^\s+-\s+\S/.test(after)) currentEvent.commentLines.push(after.replace(/^\s+-\s+/, ""));
           continue;
         }
       }
@@ -516,12 +553,22 @@ function parseLines(rawLines) {
   console.log('[CarMap] raw events:', events.length, '  seenAnyOwner:', seenAnyOwner);
   console.log('[CarMap] sample:', events.slice(0,3));
 
-  // Post-process: classify, pick best comment, inherit location for locationless events
+  // Post-process: classify, pick best comment, inherit location for locationless events.
+  // Without owner headers, estimate owners from CARFAX's own "New owner reported" events.
   let inheritLoc = null;
+  let estOwner = 1;
   for (const e of events) {
+    if (!sawOwnerHeader) {
+      if (e.commentLines.some(l => /new owner reported/i.test(l))) estOwner++;
+      e.owner = estOwner;
+    }
     e.type = classifyType(e.commentLines);
     e.mainComment = bestComment(e.commentLines);
     if (e.location) { inheritLoc = e.location; }
+    else if (e.sourceRegion && (!inheritLoc || inheritLoc.split(', ')[1] !== REGIONS[e.sourceRegion])) {
+      // Previous city is in another state/province: place the event at the region instead
+      e.location = e.sourceRegion; e.locationInherited = true;
+    }
     else if (inheritLoc) { e.location = inheritLoc; e.locationInherited = true; }
   }
 
@@ -534,11 +581,16 @@ function parseLines(rawLines) {
 
 async function geocodeSingle(location) {
   if (GEO_CACHE[location]) return GEO_CACHE[location];
-  const [city, state] = location.split(', ');
-  if (!state) return null;
+  let [city, state] = location.split(', ');
+  if (!state) {
+    if (!REGIONS[location]) return null;
+    city = null; state = location;                     // region-only location, e.g. "Quebec"
+  }
+  const country = CA_PROVINCES.has(REGIONS[state] || state) ? 'Canada' : 'USA';
   try {
     const url = `https://nominatim.openstreetmap.org/search?` +
-      `city=${encodeURIComponent(city)}&state=${encodeURIComponent(state)}&country=USA&format=json&limit=1`;
+      (city ? `city=${encodeURIComponent(city)}&` : '') +
+      `state=${encodeURIComponent(state)}&country=${country}&format=json&limit=1`;
     const r = await fetch(url);
     const data = await r.json();
     if (data[0]) {
