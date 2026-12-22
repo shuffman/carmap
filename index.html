@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>CarMap v1.3.4 — Vehicle History Visualizer</title>
+<title>CarMap v1.3.5 — Vehicle History Visualizer</title>
 <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"/>
 <style>
 *,*::before,*::after{box-sizing:border-box;margin:0;padding:0}
@@ -112,7 +112,7 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;h
 
 <!-- Upload -->
 <div id="upload-screen">
-  <div class="logo">Car<span>Map</span> <span style="font-size:1rem;font-weight:400;color:#475569;letter-spacing:0">v1.3.4</span></div>
+  <div class="logo">Car<span>Map</span> <span style="font-size:1rem;font-weight:400;color:#475569;letter-spacing:0">v1.3.5</span></div>
   <div class="tagline">Upload a CARFAX report PDF to see your vehicle's full history plotted on a map.</div>
   <div id="drop-zone">
     <div class="drop-icon">📄</div>
@@ -410,6 +410,7 @@ function parseLines(rawLines) {
   // owner sections: CARFAX lists every event in one flat "Detailed History" table.
   let sawOwnerHeader = false;
   let currentStartLine = null;
+  let pageBroke = false;   // a page marker since the last date line
 
   console.log('[CarMap] extracted lines:', rawLines.length);
   // Log first 60 lines for debugging
@@ -417,7 +418,8 @@ function parseLines(rawLines) {
 
   for (const raw of rawLines) {
     const line = raw.trim();
-    if (!line || line === '~~PAGE~~') continue;
+    if (line === '~~PAGE~~') { pageBroke = true; continue; }
+    if (!line) continue;
 
     // ── Always: grab vehicle metadata from anywhere ──
     if (!vehicleInfo.name && /^\d{4}\s+[A-Z]/.test(line) && line.length < 70)
@@ -491,8 +493,12 @@ function parseLines(rawLines) {
     // ── Date line → new event ──
     const dateM = line.match(DATE_RE);
     if (dateM) {
-      // A table row split across pages is printed again at the top of the next page
-      if (currentEvent && line === currentStartLine) continue;
+      // A table row split across pages is printed again at the top of the next page.
+      // Only then: pasted text has no page markers, and there two events on one
+      // day both start with the same bare date.
+      const reprinted = pageBroke && currentEvent && line === currentStartLine;
+      pageBroke = false;
+      if (reprinted) continue;
       currentStartLine = line;
       if (currentEvent) events.push(currentEvent);
       const milM = line.match(MIL_RE);
